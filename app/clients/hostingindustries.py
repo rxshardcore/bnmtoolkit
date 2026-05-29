@@ -138,6 +138,20 @@ class HostingIndustriesClient:
             )
         return resp.text
 
+    def fetch_html(self, path: str = "domains.php") -> str:
+        """Fetch an arbitrary authenticated page (e.g. 'main.php') and return its HTML."""
+        client = self._get_client()
+        url = f"{BASE_URL}/{path.lstrip('/')}"
+        logger.info("GET %s for account '%s'", url, self._account_name)
+        resp = client.get(url)
+        resp.raise_for_status()
+
+        if self._is_login_page(resp.text):
+            raise FetchError(
+                f"Session expired or not logged in for account '{self._account_name}'"
+            )
+        return resp.text
+
     def fetch_domains(self) -> list[DomainSnapshot]:
         html = self.fetch_domains_html()
         return self.parse_domains(html)

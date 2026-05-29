@@ -54,11 +54,15 @@ ACTIVE_STATUSES = {"active", "actief"}
 CANCELLED_MARKERS = ("opgezegd", "cancel", "geannuleerd", "deleted", "verwijderd")
 
 
-def is_restorable(status: str, raw_html: str) -> bool:
-    """Een domein mag hersteld worden als het actief is EN niet opgezegd."""
+def is_restorable(status: str) -> bool:
+    """Een domein mag hersteld worden als het actief is EN niet opgezegd.
+
+    We kijken uitsluitend naar de status-tekst zelf. Opgezegde domeinen krijgen
+    bij HostingIndustries een eigen status; de overige (Expiry, Quarantaine,
+    Moving Away, ...) gelden niet als actief en worden dus overgeslagen.
+    """
     status_l = (status or "").strip().lower()
-    haystack = f"{status_l} {(raw_html or '').lower()}"
-    if any(marker in haystack for marker in CANCELLED_MARKERS):
+    if any(marker in status_l for marker in CANCELLED_MARKERS):
         return False
     return status_l in ACTIVE_STATUSES
 
@@ -90,7 +94,7 @@ def fetch_active_domains(username: str, password: str, account_name: str,
     active: set[str] = set()
     for snap in snapshots:
         status_counts[(snap.status or "").strip() or "(leeg)"] += 1
-        if is_restorable(snap.status, snap.raw_html):
+        if is_restorable(snap.status):
             active.add(normalize_domain(snap.full_domain))
 
     logger.info("[%s] HostingIndustries: %d domeinen totaal", account_name, len(snapshots))

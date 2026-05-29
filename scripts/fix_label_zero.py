@@ -10,16 +10,25 @@ zoeken we op in de Linkstatus-database en zetten we op het juiste label:
   - Blauwe Monsters  -> database linkstatus_blauwemonsters -> labelId 78
   - Brand New Media  -> database linkstatus_brandnewmedia  -> labelId 74
 
+Door een storing zijn veel ACTIEVE domeinen verkeerd gelabeld geraakt:
+  - labelId 0  (leeg/kapot)
+  - labelId 79 ("Deleted")
+
+Voor elk domein dat in HostingIndustries Active is, overschrijven we daarom
+zowel label 0 als label 79 naar het juiste bedrijfslabel (78 / 74). Domeinen
+die in HI NIET actief zijn (echt opgezegd/deleted) blijven met rust en houden
+hun label 79.
+
 Aanpak (REVERSE matching)
 -------------------------
-We werken vanuit de actieve HI-domeinen naar de database (niet andersom). Per
-actief domein dat in de `domains`-tabel bestaat, kijken we naar de huidige
-`domlabels`-rijen en delen we het in:
+We werken vanuit de actieve HI-domeinen naar de database. Per actief domein dat
+in de `domains`-tabel bestaat, kijken we naar de huidige `domlabels`-rijen:
 
-  - already_target : heeft het juiste label al  -> niets doen
-  - has_zero       : heeft labelId 0 (storing)   -> 0 wordt hersteld naar 78/74
-  - other_only     : heeft alleen ander label    -> alleen met --enforce
-  - no_label_row   : heeft geen label-rij         -> alleen met --enforce
+  - already_target : heeft het juiste label al, geen 0/79  -> niets doen
+  - fix            : heeft labelId 0 of 79 (storing)        -> wordt 78/74
+  - cleanup        : heeft al 78/74 MAAR ook nog 0/79       -> 0/79-rijen weg
+  - other_only     : heeft alleen een ander label (bv. 76)  -> alleen --enforce
+  - no_label_row   : heeft geen label-rij                    -> alleen --enforce
 
 Orphan-rijen (domlabels.domId zonder bestaand domein) laten we altijd met rust.
 
@@ -30,7 +39,7 @@ weggeschreven.
 
   --commit            voert het herstel uit
   --enforce           neemt OOK other_only / no_label_row mee (voegt het label
-                      toe; overschrijft nooit een bestaand label als 76/79)
+                      toe; raakt bestaande labels als 76 niet aan)
 
 Gebruik (op de server, in docker):
   docker compose build runner
@@ -53,7 +62,9 @@ from app.utils.domain_normalization import normalize_domain
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("fix_label_zero")
 
-BROKEN_LABEL_ID = 0
+# Labels die door de storing fout staan op actieve domeinen en hersteld moeten
+# worden: 0 (leeg/kapot) en 79 ("Deleted").
+RESTORABLE_LABEL_IDS = {0, 79}
 ACTIVE_STATUSES = {"active", "actief"}
 CANCELLED_MARKERS = ("opgezegd", "cancel", "geannuleerd", "deleted", "verwijderd")
 
@@ -108,10 +119,11 @@ def process_database(db_url: str, db_name: str, target_label_id: int,
     session = get_source_session(db_url)
     st = {k: 0 for k in (
         "active_hi", "active_in_db", "not_in_db", "already_target",
-        "has_zero", "other_only", "no_label_row", "fixed_zero", "enforced",
+        "fix", "cleanup", "other_only", "no_label_row",
+        "rows_updated", "rows_deleted", "enforced",
     )}
     st["active_hi"] = len(active_norms)
-    sample_zero: list = []
+    sample_fix: list = []
     sample_other: list = []
     sample_missing: list = []
     try:
@@ -142,62 +154,78 @@ def process_database(db_url: str, db_name: str, target_label_id: int,
             for row in session.query(DomLabel).filter(DomLabel.domId.in_(chunk)).all():
                 labels_by_dom[row.domId].append(row)
 
-        to_fix_zero: list[DomLabel] = []
-        to_enforce: list[int] = []
         for did in active_id_list:
             rows = labels_by_dom.get(did, [])
             labs = {r.labelId for r in rows}
-            if target_label_id in labs:
+            restorable_rows = [r for r in rows if r.labelId in RESTORABLE_LABEL_IDS]
+            has_target = target_label_id in labs
+
+            if has_target and not restorable_rows:
+                # al goed, niets te doen
                 st["already_target"] += 1
-            elif BROKEN_LABEL_ID in labs:
-                st["has_zero"] += 1
-                to_fix_zero.append(next(r for r in rows if r.labelId == BROKEN_LABEL_ID))
-                if len(sample_zero) < 15:
-                    sample_zero.append((did, id_to_wp.get(did)))
-            elif not rows:
+                continue
+
+            if restorable_rows:
+                # Domein is actief maar draagt label 0 en/of 79 (storingsschade).
+                if has_target:
+                    # juiste label staat er al -> stale 0/79-rijen verwijderen
+                    st["cleanup"] += 1
+                    for r in restorable_rows:
+                        session.delete(r)
+                        st["rows_deleted"] += 1
+                else:
+                    # eerste kapotte rij naar het juiste label; overige weg
+                    st["fix"] += 1
+                    restorable_rows[0].labelId = target_label_id
+                    st["rows_updated"] += 1
+                    for extra in restorable_rows[1:]:
+                        session.delete(extra)
+                        st["rows_deleted"] += 1
+                    if len(sample_fix) < 15:
+                        sample_fix.append((did, id_to_wp.get(did), sorted(labs)))
+                continue
+
+            # Geen target en geen 0/79: ander label, of helemaal geen label-rij.
+            if not rows:
                 st["no_label_row"] += 1
-                to_enforce.append(did)
+                if enforce:
+                    session.add(DomLabel(labelId=target_label_id, domId=did))
+                    st["enforced"] += 1
             else:
                 st["other_only"] += 1
-                to_enforce.append(did)
                 if len(sample_other) < 15:
                     sample_other.append((did, id_to_wp.get(did), sorted(labs)))
+                if enforce:
+                    session.add(DomLabel(labelId=target_label_id, domId=did))
+                    st["enforced"] += 1
 
         # --- rapport ---
         logger.info("[%s] actieve HI-domeinen gevonden in domains: %d (niet in db: %d)",
                     db_name, st["active_in_db"], st["not_in_db"])
-        logger.info("[%s] indeling actieve domeinen -> al goed=%d, labelId0=%d, "
-                    "ander label=%d, geen label-rij=%d",
-                    db_name, st["already_target"], st["has_zero"],
+        logger.info("[%s] indeling -> al goed=%d, te herstellen (0/79)=%d, "
+                    "opschonen (target+0/79)=%d, ander label=%d, geen label-rij=%d",
+                    db_name, st["already_target"], st["fix"], st["cleanup"],
                     st["other_only"], st["no_label_row"])
-        if sample_zero:
-            logger.info("[%s] voorbeelden labelId0 (domId, wp_domain): %s", db_name, sample_zero[:8])
+        if sample_fix:
+            logger.info("[%s] voorbeelden te herstellen (domId, wp_domain, huidige labels): %s",
+                        db_name, sample_fix[:8])
         if sample_other:
             logger.info("[%s] voorbeelden ander-label (domId, wp_domain, labels): %s", db_name, sample_other[:8])
         if sample_missing:
             logger.info("[%s] voorbeelden actief-maar-niet-in-db: %s", db_name, sample_missing[:8])
 
-        # --- schrijven ---
-        for zr in to_fix_zero:
-            zr.labelId = target_label_id
-            st["fixed_zero"] += 1
-        if enforce:
-            for did in to_enforce:
-                session.add(DomLabel(labelId=target_label_id, domId=did))
-                st["enforced"] += 1
-
-        will_write = st["fixed_zero"] + (st["enforced"] if enforce else 0)
+        will_write = st["rows_updated"] + st["rows_deleted"] + st["enforced"]
         if commit and will_write:
             session.commit()
-            logger.info("[%s] COMMIT: %d x labelId 0->%d hersteld%s",
-                        db_name, st["fixed_zero"], target_label_id,
+            logger.info("[%s] COMMIT: %d labels gezet op %d, %d stale 0/79-rijen verwijderd%s",
+                        db_name, st["rows_updated"], target_label_id, st["rows_deleted"],
                         f", {st['enforced']} label toegevoegd (enforce)" if enforce else "")
         else:
             session.rollback()
-            logger.info("[%s] DRY-RUN: niets weggeschreven "
-                        "(zou herstellen: %d labelId0%s)",
-                        db_name, st["fixed_zero"],
-                        f" + {st['enforced']} enforce-toevoegingen" if enforce else "")
+            logger.info("[%s] DRY-RUN: niets weggeschreven (zou: %d labels zetten op %d, "
+                        "%d stale 0/79-rijen verwijderen%s)",
+                        db_name, st["rows_updated"], target_label_id, st["rows_deleted"],
+                        f", {st['enforced']} enforce-toevoegingen" if enforce else "")
     except Exception:
         session.rollback()
         raise
@@ -255,11 +283,14 @@ def main() -> int:
     logger.info("══════════════ SAMENVATTING (%s) ══════════════", mode)
     for company, st in overall:
         logger.info(
-            "%s: actief-in-db=%d | al goed=%d | labelId0->fix=%d | "
-            "ander-label=%d, geen-label=%d (enforce zou +%d zetten) | niet-in-db=%d",
+            "%s: actief-in-db=%d | al goed=%d | herstellen(0/79)=%d | opschonen=%d | "
+            "ander-label=%d, geen-label=%d (enforce zou +%d zetten) | niet-in-db=%d || "
+            "wegschrijven: %d updates, %d deletes",
             company, st.get("active_in_db", 0), st.get("already_target", 0),
-            st.get("fixed_zero", 0), st.get("other_only", 0), st.get("no_label_row", 0),
+            st.get("fix", 0), st.get("cleanup", 0),
+            st.get("other_only", 0), st.get("no_label_row", 0),
             st.get("other_only", 0) + st.get("no_label_row", 0), st.get("not_in_db", 0),
+            st.get("rows_updated", 0), st.get("rows_deleted", 0),
         )
     if not args.commit:
         logger.info("Dit was een DRY-RUN. Draai met --commit (evt. --enforce) om weg te schrijven.")

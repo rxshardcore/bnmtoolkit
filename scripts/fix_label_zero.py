@@ -4,31 +4,38 @@ nog actief zijn.
 
 Regel (door de gebruiker bevestigd)
 -----------------------------------
-Het HostingIndustries-portaal bepaalt welke domeinen actief zijn. Die domeinen
-zoeken we op in de Linkstatus-database en zetten we op het juiste label:
+Het HostingIndustries-portaal bepaalt welke domeinen actief zijn en van wie ze
+zijn. Het EIGENAAR-account bepaalt het label, NIET de database waarin het
+domein toevallig staat:
 
-  - Blauwe Monsters  -> database linkstatus_blauwemonsters -> labelId 78
-  - Brand New Media  -> database linkstatus_brandnewmedia  -> labelId 74
+  - actief in HI-account 'blauwemonsters' -> label 78 (Blauwe Monsters)
+  - actief in HI-account 'brandnewmedia'  -> label 74 (Brand New Media)
 
-Door een storing zijn veel ACTIEVE domeinen verkeerd gelabeld geraakt:
+Belangrijk: beide linkstatus-databases bevatten domeinen van meerdere eigenaren.
+Er staan dus bijv. Blauwe Monsters-domeinen IN de brandnewmedia-database. Daarom
+passen we beide actieflijsten toe op BEIDE databases.
+
+Door een storing zijn veel actieve domeinen verkeerd gelabeld geraakt:
   - labelId 0  (leeg/kapot)
   - labelId 79 ("Deleted")
 
-Voor elk domein dat in HostingIndustries Active is, overschrijven we daarom
-zowel label 0 als label 79 naar het juiste bedrijfslabel (78 / 74). Domeinen
-die in HI NIET actief zijn (echt opgezegd/deleted) blijven met rust en houden
-hun label 79.
+Voor elk domein dat in HostingIndustries Active is, overschrijven we zowel label
+0 als 79 naar het juiste eigenaarslabel (78 / 74). Domeinen die in geen van
+beide HI-accounts actief zijn (echt opgezegd/deleted), of die een ander geldig
+label hebben (73/75/76/77), laten we met rust.
 
-Aanpak (REVERSE matching)
--------------------------
-We werken vanuit de actieve HI-domeinen naar de database. Per actief domein dat
-in de `domains`-tabel bestaat, kijken we naar de huidige `domlabels`-rijen:
+Aanpak
+------
+1. Haal de actieve domeinen op uit BEIDE HI-accounts en bouw een map
+   genormaliseerd-domein -> doellabel (78 of 74).
+2. Loop over BEIDE databases. Per domein in `domains` dat in de map staat,
+   kijken we naar de huidige `domlabels`-rijen:
 
-  - already_target : heeft het juiste label al, geen 0/79  -> niets doen
-  - fix            : heeft labelId 0 of 79 (storing)        -> wordt 78/74
-  - cleanup        : heeft al 78/74 MAAR ook nog 0/79       -> 0/79-rijen weg
-  - other_only     : heeft alleen een ander label (bv. 76)  -> alleen --enforce
-  - no_label_row   : heeft geen label-rij                    -> alleen --enforce
+     already_target : heeft eigen doellabel al, geen 0/79  -> niets doen
+     fix            : heeft labelId 0 of 79 (storing)        -> wordt 78/74
+     cleanup        : heeft doellabel al MAAR ook nog 0/79   -> 0/79-rijen weg
+     other_only     : heeft alleen ander label (73/75/76/77) -> alleen --enforce
+     no_label_row   : heeft geen label-rij                    -> alleen --enforce
 
 Orphan-rijen (domlabels.domId zonder bestaand domein) laten we altijd met rust.
 
@@ -114,61 +121,49 @@ def fetch_active_domains(username: str, password: str, account_name: str,
     return active
 
 
-def process_database(db_url: str, db_name: str, target_label_id: int,
-                     active_norms: set[str], commit: bool, enforce: bool) -> dict:
+def process_database(db_url: str, db_name: str, norm_to_target: dict[str, int],
+                     commit: bool, enforce: bool) -> dict:
     session = get_source_session(db_url)
     st = {k: 0 for k in (
-        "active_hi", "active_in_db", "not_in_db", "already_target",
-        "fix", "cleanup", "other_only", "no_label_row",
-        "rows_updated", "rows_deleted", "enforced",
+        "active_in_db", "already_target", "fix", "cleanup",
+        "other_only", "no_label_row", "rows_updated", "rows_deleted", "enforced",
     )}
-    st["active_hi"] = len(active_norms)
+    fixed_by_target: dict[int, int] = defaultdict(int)
     sample_fix: list = []
-    sample_other: list = []
-    sample_missing: list = []
     try:
-        # --- domains-tabel inlezen, genormaliseerd ---
-        norm_to_ids: dict[str, list[int]] = defaultdict(list)
+        # --- actieve domeinen in deze db koppelen aan hun doellabel ---
+        id_to_target: dict[int, int] = {}
         id_to_wp: dict[int, str] = {}
         for d in session.query(Domain.id, Domain.wp_domain).all():
-            if d.wp_domain:
-                norm_to_ids[normalize_domain(d.wp_domain)].append(d.id)
+            if not d.wp_domain:
+                continue
+            target = norm_to_target.get(normalize_domain(d.wp_domain))
+            if target is not None:
+                id_to_target[d.id] = target
                 id_to_wp[d.id] = d.wp_domain
-
-        # --- actieve HI-domeinen koppelen aan domein-id's ---
-        active_ids: set[int] = set()
-        for n in active_norms:
-            ids = norm_to_ids.get(n)
-            if ids:
-                active_ids.update(ids)
-            else:
-                st["not_in_db"] += 1
-                if len(sample_missing) < 15:
-                    sample_missing.append(n)
-        st["active_in_db"] = len(active_ids)
+        st["active_in_db"] = len(id_to_target)
 
         # --- huidige labels van die domeinen ophalen ---
         labels_by_dom: dict[int, list[DomLabel]] = defaultdict(list)
-        active_id_list = list(active_ids)
-        for chunk in _chunks(active_id_list, 1000):
+        ids = list(id_to_target)
+        for chunk in _chunks(ids, 1000):
             for row in session.query(DomLabel).filter(DomLabel.domId.in_(chunk)).all():
                 labels_by_dom[row.domId].append(row)
 
-        for did in active_id_list:
+        for did in ids:
+            target = id_to_target[did]
             rows = labels_by_dom.get(did, [])
             labs = {r.labelId for r in rows}
             restorable_rows = [r for r in rows if r.labelId in RESTORABLE_LABEL_IDS]
-            has_target = target_label_id in labs
+            has_target = target in labs
 
             if has_target and not restorable_rows:
-                # al goed, niets te doen
                 st["already_target"] += 1
                 continue
 
             if restorable_rows:
-                # Domein is actief maar draagt label 0 en/of 79 (storingsschade).
                 if has_target:
-                    # juiste label staat er al -> stale 0/79-rijen verwijderen
+                    # doellabel staat er al -> stale 0/79-rijen verwijderen
                     st["cleanup"] += 1
                     for r in restorable_rows:
                         session.delete(r)
@@ -176,61 +171,58 @@ def process_database(db_url: str, db_name: str, target_label_id: int,
                 else:
                     # eerste kapotte rij naar het juiste label; overige weg
                     st["fix"] += 1
-                    restorable_rows[0].labelId = target_label_id
+                    restorable_rows[0].labelId = target
                     st["rows_updated"] += 1
+                    fixed_by_target[target] += 1
                     for extra in restorable_rows[1:]:
                         session.delete(extra)
                         st["rows_deleted"] += 1
                     if len(sample_fix) < 15:
-                        sample_fix.append((did, id_to_wp.get(did), sorted(labs)))
+                        sample_fix.append((did, id_to_wp.get(did), sorted(labs), target))
                 continue
 
-            # Geen target en geen 0/79: ander label, of helemaal geen label-rij.
+            # Geen doellabel en geen 0/79: ander label, of helemaal geen label-rij.
             if not rows:
                 st["no_label_row"] += 1
                 if enforce:
-                    session.add(DomLabel(labelId=target_label_id, domId=did))
+                    session.add(DomLabel(labelId=target, domId=did))
                     st["enforced"] += 1
             else:
                 st["other_only"] += 1
-                if len(sample_other) < 15:
-                    sample_other.append((did, id_to_wp.get(did), sorted(labs)))
                 if enforce:
-                    session.add(DomLabel(labelId=target_label_id, domId=did))
+                    session.add(DomLabel(labelId=target, domId=did))
                     st["enforced"] += 1
 
         # --- rapport ---
-        logger.info("[%s] actieve HI-domeinen gevonden in domains: %d (niet in db: %d)",
-                    db_name, st["active_in_db"], st["not_in_db"])
-        logger.info("[%s] indeling -> al goed=%d, te herstellen (0/79)=%d, "
-                    "opschonen (target+0/79)=%d, ander label=%d, geen label-rij=%d",
-                    db_name, st["already_target"], st["fix"], st["cleanup"],
-                    st["other_only"], st["no_label_row"])
+        logger.info("[%s] actieve (HI) domeinen in deze db: %d", db_name, st["active_in_db"])
+        logger.info("[%s] indeling -> al goed=%d, te herstellen (0/79)=%d "
+                    "(naar 78=%d, naar 74=%d), opschonen=%d, ander label=%d, geen label-rij=%d",
+                    db_name, st["already_target"], st["fix"],
+                    fixed_by_target.get(78, 0), fixed_by_target.get(74, 0),
+                    st["cleanup"], st["other_only"], st["no_label_row"])
         if sample_fix:
-            logger.info("[%s] voorbeelden te herstellen (domId, wp_domain, huidige labels): %s",
+            logger.info("[%s] voorbeelden te herstellen (domId, wp_domain, huidige labels, ->doel): %s",
                         db_name, sample_fix[:8])
-        if sample_other:
-            logger.info("[%s] voorbeelden ander-label (domId, wp_domain, labels): %s", db_name, sample_other[:8])
-        if sample_missing:
-            logger.info("[%s] voorbeelden actief-maar-niet-in-db: %s", db_name, sample_missing[:8])
 
         will_write = st["rows_updated"] + st["rows_deleted"] + st["enforced"]
         if commit and will_write:
             session.commit()
-            logger.info("[%s] COMMIT: %d labels gezet op %d, %d stale 0/79-rijen verwijderd%s",
-                        db_name, st["rows_updated"], target_label_id, st["rows_deleted"],
+            logger.info("[%s] COMMIT: %d labels gezet (78=%d, 74=%d), %d stale 0/79-rijen verwijderd%s",
+                        db_name, st["rows_updated"], fixed_by_target.get(78, 0),
+                        fixed_by_target.get(74, 0), st["rows_deleted"],
                         f", {st['enforced']} label toegevoegd (enforce)" if enforce else "")
         else:
             session.rollback()
-            logger.info("[%s] DRY-RUN: niets weggeschreven (zou: %d labels zetten op %d, "
+            logger.info("[%s] DRY-RUN: niets weggeschreven (zou: %d labels zetten, "
                         "%d stale 0/79-rijen verwijderen%s)",
-                        db_name, st["rows_updated"], target_label_id, st["rows_deleted"],
+                        db_name, st["rows_updated"], st["rows_deleted"],
                         f", {st['enforced']} enforce-toevoegingen" if enforce else "")
     except Exception:
         session.rollback()
         raise
     finally:
         session.close()
+    st["fixed_by_target"] = dict(fixed_by_target)
     return st
 
 
@@ -239,57 +231,72 @@ def main() -> int:
     parser.add_argument("--commit", action="store_true",
                         help="Schrijf wijzigingen echt weg (zonder = dry-run)")
     parser.add_argument("--enforce", action="store_true",
-                        help="Neem ook actieve domeinen mee zonder labelId0 (voegt label toe)")
+                        help="Neem ook actieve domeinen mee zonder 0/79 (voegt label toe)")
     args = parser.parse_args()
 
     s = get_settings()
-    jobs = [
-        {"company": "Blauwe Monsters", "db_name": s.source_db1_name,
-         "db_url": s._db_url(s.source_db1_host, s.source_db1_port, s.source_db1_name,
-                             s.source_db1_user, s.source_db1_password),
-         "hi_username": s.hi_account1_username, "hi_password": s.hi_account1_password,
-         "hi_name": s.hi_account1_name, "target_label_id": 78},
-        {"company": "Brand New Media", "db_name": s.source_db2_name,
-         "db_url": s._db_url(s.source_db2_host, s.source_db2_port, s.source_db2_name,
-                             s.source_db2_user, s.source_db2_password),
-         "hi_username": s.hi_account2_username, "hi_password": s.hi_account2_password,
-         "hi_name": s.hi_account2_name, "target_label_id": 74},
+
+    # --- 1. actieve domeinen + doellabel per HI-account ophalen ---
+    accounts = [
+        (78, "Blauwe Monsters", s.hi_account1_username, s.hi_account1_password, s.hi_account1_name),
+        (74, "Brand New Media", s.hi_account2_username, s.hi_account2_password, s.hi_account2_name),
     ]
+    norm_to_target: dict[str, int] = {}
+    conflicts: list[tuple[str, int, int]] = []
 
     mode = "LIVE (commit)" if args.commit else "DRY-RUN"
     if args.enforce:
         mode += " +enforce"
     logger.info("=== Label-herstel gestart — modus: %s ===", mode)
 
-    overall: list[tuple[str, dict]] = []
-    for job in jobs:
-        if not job["db_name"] or not job["hi_username"]:
-            logger.warning("Job '%s' overgeslagen: niet geconfigureerd", job["company"])
+    for target, company, user, pwd, name in accounts:
+        if not user:
+            logger.warning("HI-account '%s' niet geconfigureerd, overgeslagen", company)
             continue
         logger.info("──────────────────────────────────────────────")
-        logger.info("Verwerk: %s  (db=%s, doel-label=%d)",
-                    job["company"], job["db_name"], job["target_label_id"])
-        active = fetch_active_domains(job["hi_username"], job["hi_password"], job["hi_name"],
-                                      s.hi_request_timeout, s.hi_max_retries)
-        if not active:
-            logger.warning("[%s] Geen actieve domeinen bij HostingIndustries — overgeslagen.",
-                           job["company"])
-            overall.append((job["company"], {}))
+        logger.info("Actieve domeinen ophalen: %s (doel-label %d)", company, target)
+        active = fetch_active_domains(user, pwd, name, s.hi_request_timeout, s.hi_max_retries)
+        for n in active:
+            if n in norm_to_target and norm_to_target[n] != target:
+                conflicts.append((n, norm_to_target[n], target))
+            else:
+                norm_to_target.setdefault(n, target)
+
+    if conflicts:
+        logger.warning("LET OP: %d domeinen actief in beide HI-accounts (eerste/78 wint): %s",
+                       len(conflicts), conflicts[:10])
+    logger.info("Totaal unieke actieve domeinen (beide accounts): %d", len(norm_to_target))
+
+    if not norm_to_target:
+        logger.error("Geen actieve domeinen opgehaald — gestopt (controleer HI-login/IP-toegang).")
+        return 1
+
+    # --- 2. beide databases verwerken ---
+    databases = [
+        (s.source_db1_name, s._db_url(s.source_db1_host, s.source_db1_port, s.source_db1_name,
+                                      s.source_db1_user, s.source_db1_password)),
+        (s.source_db2_name, s._db_url(s.source_db2_host, s.source_db2_port, s.source_db2_name,
+                                      s.source_db2_user, s.source_db2_password)),
+    ]
+
+    overall: list[tuple[str, dict]] = []
+    for db_name, db_url in databases:
+        if not db_name:
             continue
-        st = process_database(job["db_url"], job["db_name"], job["target_label_id"],
-                              active, args.commit, args.enforce)
-        overall.append((job["company"], st))
+        logger.info("──────────────────────────────────────────────")
+        logger.info("Verwerk database: %s", db_name)
+        st = process_database(db_url, db_name, norm_to_target, args.commit, args.enforce)
+        overall.append((db_name, st))
 
     logger.info("══════════════ SAMENVATTING (%s) ══════════════", mode)
-    for company, st in overall:
+    for db_name, st in overall:
+        fbt = st.get("fixed_by_target", {})
         logger.info(
-            "%s: actief-in-db=%d | al goed=%d | herstellen(0/79)=%d | opschonen=%d | "
-            "ander-label=%d, geen-label=%d (enforce zou +%d zetten) | niet-in-db=%d || "
-            "wegschrijven: %d updates, %d deletes",
-            company, st.get("active_in_db", 0), st.get("already_target", 0),
-            st.get("fix", 0), st.get("cleanup", 0),
+            "%s: actief-in-db=%d | al goed=%d | herstellen(0/79)=%d (->78=%d, ->74=%d) | "
+            "opschonen=%d | ander-label=%d, geen-label=%d || wegschrijven: %d updates, %d deletes",
+            db_name, st.get("active_in_db", 0), st.get("already_target", 0),
+            st.get("fix", 0), fbt.get(78, 0), fbt.get(74, 0), st.get("cleanup", 0),
             st.get("other_only", 0), st.get("no_label_row", 0),
-            st.get("other_only", 0) + st.get("no_label_row", 0), st.get("not_in_db", 0),
             st.get("rows_updated", 0), st.get("rows_deleted", 0),
         )
     if not args.commit:

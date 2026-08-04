@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Callable
 
 from fastapi import FastAPI, Request, Depends, Form, Query
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 from app.clients.audit_db import get_audit_session
@@ -321,6 +322,7 @@ def register_routes(
     def wordpress_remediation_page(
         request: Request,
         status: str = Query(""),
+        job: str = Query(""),
         user: str = Depends(auth),
     ):
         session = _audit()
@@ -335,10 +337,49 @@ def register_routes(
                 "attempts": attempts,
                 "newspaper_sites": newspaper_sites,
                 "status_filter": status,
+                "active_job_id": job,
                 "user": user,
             })
         finally:
             session.close()
+
+    @app.get("/wordpress-remediation/stream/{job_id}")
+    async def wordpress_remediation_stream(job_id: str, user: str = Depends(auth)):
+        """Server-Sent Events stream of live remediation progress."""
+        from app.services.remediation_jobs import get_job
+
+        job = get_job(job_id)
+        if not job:
+            return HTMLResponse("Job not found", status_code=404)
+
+        async def event_generator():
+            cursor = 0
+            # Replay buffered events first
+            while True:
+                events = await asyncio.to_thread(job.wait_for_events, cursor, 1.0)
+                if events:
+                    for event in events:
+                        cursor = event["seq"]
+                        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    if job.status in {"done", "failed"} and cursor >= len(job.events):
+                        yield f"data: {json.dumps({'seq': cursor, 'level': 'info', 'message': '', 'step': 'eof', 'job_status': job.status})}\n\n"
+                        break
+                elif job.status in {"done", "failed"}:
+                    yield f"data: {json.dumps({'seq': cursor, 'level': 'info', 'message': '', 'step': 'eof', 'job_status': job.status})}\n\n"
+                    break
+                else:
+                    # keepalive comment so proxies don't close idle streams
+                    yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/repeat-offenders/{batch_id}/reset", response_class=HTMLResponse)
     def reset_repeat_offender_batch(request: Request, batch_id: int, user: str = Depends(auth)):
@@ -434,15 +475,13 @@ def register_routes(
         finally:
             loop.close()
 
-    def _run_wordpress_remediation(dry_run: bool) -> None:
-        import copy
-        from app.services.wordpress_remediation_service import run_wordpress_remediation
-        s = copy.copy(settings)
-        s.dry_run = dry_run
-        try:
-            run_wordpress_remediation(s)
-        except Exception as exc:
-            logger.error("WordPress remediation failed (dry_run=%s): %s", dry_run, exc)
+    def _start_wp_job(dry_run: bool, only_domains: list[str] | None = None):
+        from app.services.remediation_jobs import start_wordpress_remediation_job
+        return start_wordpress_remediation_job(
+            settings,
+            dry_run=dry_run,
+            only_domains=only_domains,
+        )
 
     @app.post("/trigger/dry-run", response_class=HTMLResponse)
     def trigger_dry_run(request: Request, user: str = Depends(auth)):
@@ -462,16 +501,33 @@ def register_routes(
 
     @app.post("/trigger/wordpress-dry-run", response_class=HTMLResponse)
     def trigger_wordpress_dry_run(request: Request, user: str = Depends(auth)):
-        import threading
-        t = threading.Thread(target=_run_wordpress_remediation, args=(True,), daemon=True)
-        t.start()
-        logger.info("WordPress remediation dry-run triggered by %s", user)
-        return RedirectResponse("/wordpress-remediation", status_code=303)
+        job = _start_wp_job(dry_run=True)
+        logger.info("WordPress remediation dry-run triggered by %s (job=%s)", user, job.id)
+        return RedirectResponse(f"/wordpress-remediation?job={job.id}", status_code=303)
 
     @app.post("/trigger/wordpress-live-run", response_class=HTMLResponse)
     def trigger_wordpress_live_run(request: Request, user: str = Depends(auth)):
-        import threading
-        t = threading.Thread(target=_run_wordpress_remediation, args=(False,), daemon=True)
-        t.start()
-        logger.info("WordPress remediation LIVE run triggered by %s", user)
-        return RedirectResponse("/wordpress-remediation", status_code=303)
+        job = _start_wp_job(dry_run=False)
+        logger.info("WordPress remediation LIVE run triggered by %s (job=%s)", user, job.id)
+        return RedirectResponse(f"/wordpress-remediation?job={job.id}", status_code=303)
+
+    @app.post("/trigger/wordpress-resolve", response_class=HTMLResponse)
+    def trigger_wordpress_resolve(
+        request: Request,
+        domain: str = Form(""),
+        dry_run: str = Form("1"),
+        user: str = Depends(auth),
+    ):
+        domain = (domain or "").strip()
+        if not domain:
+            return RedirectResponse("/wordpress-remediation", status_code=303)
+        is_dry = dry_run != "0"
+        job = _start_wp_job(dry_run=is_dry, only_domains=[domain])
+        logger.info(
+            "WordPress resolve %s for %s triggered by %s (job=%s)",
+            "dry-run" if is_dry else "LIVE",
+            domain,
+            user,
+            job.id,
+        )
+        return RedirectResponse(f"/wordpress-remediation?job={job.id}", status_code=303)

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import bindparam, text
 
 from app.clients.source_db import get_source_session
 from app.config import Settings
 from app.repositories import audit_repository
+from app.services.remediation_progress import ProgressCallback, emit_progress, guidance_for
 from app.services.wordpress_client import WordPressCheckResult, WordPressClient
 from app.services.wordpress_credentials_service import (
     CredentialSchema,
@@ -150,8 +151,54 @@ def classify_label_preflight(label_ids: set[int], jg_label_id: int, expired_labe
     return None
 
 
-def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
-    """Run WordPress remediation across configured source databases."""
+def _normalize_domain_filter(only_domains: Iterable[str] | None) -> set[str] | None:
+    if not only_domains:
+        return None
+    normalized = {normalize_domain(d) for d in only_domains if d and normalize_domain(d)}
+    return normalized or None
+
+
+def _emit_result(
+    on_progress: ProgressCallback,
+    *,
+    site: str,
+    db_name: str,
+    result: WordPressCheckResult,
+) -> None:
+    level = "success" if result.status in {
+        "plugin_removed", "plugin_not_found", "deleted_label79", "plugin_present_dry_run",
+    } else ("warning" if result.status in {"skipped_jg_label", "login_blocked"} else "error")
+    if result.status in {"missing_credentials"}:
+        level = "warning"
+    msg = result.message or result.status
+    emit_progress(
+        on_progress,
+        f"[{db_name}] Resultaat {site}: {result.status}" + (f" — {msg}" if result.message else ""),
+        level=level,
+        site=site,
+        status=result.status,
+        step="result",
+    )
+    emit_progress(
+        on_progress,
+        f"→ {guidance_for(result.status)}",
+        level="info",
+        site=site,
+        status=result.status,
+        step="guidance",
+    )
+
+
+def run_wordpress_remediation(
+    settings: Settings,
+    on_progress: ProgressCallback = None,
+    only_domains: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Run WordPress remediation across configured source databases.
+
+    ``on_progress`` receives dict events for the live dashboard log.
+    ``only_domains`` limits the run to specific websites (normalized match).
+    """
     from app.clients.audit_db import get_audit_session, ensure_wordpress_remediation_tables
 
     audit = get_audit_session(settings.audit_db_url)
@@ -159,6 +206,7 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
     run = audit_repository.create_run(audit, dry_run=settings.dry_run)
     audit.commit()
     run_id = run.id
+    domain_filter = _normalize_domain_filter(only_domains)
 
     totals = {
         "checked": 0,
@@ -169,13 +217,23 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
         "site_errors": 0,
         "newspaper": 0,
         "errors": 0,
+        "run_id": run_id,
     }
 
     mode = "DRY-RUN" if settings.dry_run else "LIVE"
     audit_repository.log_entry(audit, run_id, "INFO", f"WordPress remediation started in {mode} mode")
+    emit_progress(
+        on_progress,
+        f"WordPress remediation gestart ({mode})"
+        + (f" — filter: {', '.join(sorted(domain_filter))}" if domain_filter else " — alle failed-domain websites"),
+        level="info",
+        step="start",
+        run_id=run_id,
+    )
 
     if not settings.wp_remediation_enabled:
         audit_repository.log_entry(audit, run_id, "INFO", "WordPress remediation is disabled")
+        emit_progress(on_progress, "Remediatie staat uit (WP_REMEDIATION_ENABLED=false)", level="warning", step="disabled")
         run.status = "success"
         run.summary_json = totals
         run.finished_at = datetime.utcnow()
@@ -186,6 +244,7 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
     source_dbs = settings.source_db_urls
     if not source_dbs:
         audit_repository.log_entry(audit, run_id, "ERROR", "No source databases configured")
+        emit_progress(on_progress, "Geen bron-databases geconfigureerd in .env", level="error", step="config")
         run.status = "failed"
         audit.commit()
         audit.close()
@@ -194,9 +253,20 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
     credential_schema: CredentialSchema | None = None
     credential_source = get_source_session(source_dbs[0]["url"])
     try:
+        emit_progress(on_progress, "Credential-schema ontdekken in bron-DB1…", step="credentials")
         credential_schema = discover_wordpress_credentials_schema(credential_source)
+        emit_progress(
+            on_progress,
+            f"Schema: {credential_schema.table_name}."
+            f"{credential_schema.domain_column}/"
+            f"{credential_schema.username_column}/"
+            f"{credential_schema.password_column}",
+            level="success",
+            step="credentials",
+        )
     except CredentialSchemaError as exc:
         audit_repository.log_entry(audit, run_id, "ERROR", str(exc))
+        emit_progress(on_progress, str(exc), level="error", step="credentials", status="credential_schema_missing")
         totals["errors"] += 1
     finally:
         credential_source.close()
@@ -217,11 +287,29 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                 orders = group_orders_by_website(
                     get_wordpress_remediation_orders(source, settings.wp_failed_statuses_list)
                 )
+                if domain_filter is not None:
+                    orders = [
+                        o for o in orders
+                        if normalize_domain(o.get("wp_domain", "")) in domain_filter
+                    ]
                 logger.info("[%s] WordPress remediation candidate websites: %d", db_name, len(orders))
+                emit_progress(
+                    on_progress,
+                    f"[{db_name}] {len(orders)} website(s) te controleren",
+                    step="scan",
+                )
 
                 for order in orders:
                     totals["checked"] += 1
+                    site = normalize_domain(order.get("wp_domain", "")) or order.get("wp_domain", "")
                     label_ids = order.get("label_ids", set())
+                    emit_progress(
+                        on_progress,
+                        f"[{db_name}] Start {site} "
+                        f"({order.get('order_count', 1)} order(s), status={order.get('status', '')})",
+                        site=site,
+                        step="site_start",
+                    )
 
                     preflight_status = classify_label_preflight(
                         label_ids,
@@ -233,6 +321,8 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                         totals["skipped_jg"] += 1
                         result = _static_result("skipped_jg_label", f"Skipped label {settings.jg_label_id}")
                         _record_attempt(audit, run_id, db_name, order, result)
+                        _emit_result(on_progress, site=site, db_name=db_name, result=result)
+                        audit.commit()
                         continue
 
                     if preflight_status == "deleted_label79":
@@ -246,14 +336,19 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                         totals["deleted_label79"] += len(order["order_ids"])
                         result = _static_result("deleted_label79", f"Order removed because domain has label {settings.expired_label_id}")
                         _record_attempt(audit, run_id, db_name, order, result)
+                        _emit_result(on_progress, site=site, db_name=db_name, result=result)
+                        audit.commit()
                         continue
 
                     if not credential_schema:
                         result = _static_result("credential_schema_missing", "Credential schema was not discovered")
                         _record_attempt(audit, run_id, db_name, order, result)
+                        _emit_result(on_progress, site=site, db_name=db_name, result=result)
                         totals["errors"] += 1
+                        audit.commit()
                         continue
 
+                    emit_progress(on_progress, f"[{db_name}] Credentials ophalen voor {site}…", site=site, step="credentials")
                     credentials = get_wordpress_credentials(
                         credential_source,
                         order["wp_domain"],
@@ -262,6 +357,8 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                     if not credentials:
                         result = _static_result("missing_credentials", "No WordPress credentials found")
                         _record_attempt(audit, run_id, db_name, order, result)
+                        _emit_result(on_progress, site=site, db_name=db_name, result=result)
+                        audit.commit()
                         continue
 
                     try:
@@ -273,7 +370,9 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                     except PasswordDecryptionError as exc:
                         result = _static_result("credential_decryption_failed", str(exc))
                         _record_attempt(audit, run_id, db_name, order, result)
+                        _emit_result(on_progress, site=site, db_name=db_name, result=result)
                         totals["errors"] += 1
+                        audit.commit()
                         continue
 
                     result = client.remediate(
@@ -281,6 +380,7 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                         username=credentials.username,
                         password=password,
                         dry_run=settings.dry_run,
+                        on_progress=on_progress,
                     )
 
                     if result.status in {"site_404", "site_500", "site_unreachable"}:
@@ -298,14 +398,23 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
                         )
                         source.commit()
                         totals["pending"] += len(order["order_ids"])
+                        emit_progress(
+                            on_progress,
+                            f"[{db_name}] {len(order['order_ids'])} order(s) → pending",
+                            level="success",
+                            site=site,
+                            step="db_update",
+                        )
 
                     _record_attempt(audit, run_id, db_name, order, result)
+                    _emit_result(on_progress, site=site, db_name=db_name, result=result)
                     audit.commit()
             except Exception as exc:
                 source.rollback()
                 totals["errors"] += 1
                 logger.exception("[%s] WordPress remediation failed", db_name)
                 audit_repository.log_entry(audit, run_id, "ERROR", f"[{db_name}] WordPress remediation failed: {exc}")
+                emit_progress(on_progress, f"[{db_name}] Fout: {exc}", level="error", step="error")
             finally:
                 source.close()
                 credential_source.close()
@@ -318,6 +427,15 @@ def run_wordpress_remediation(settings: Settings) -> dict[str, Any]:
         run.status = "failed" if totals["errors"] else "success"
         run.finished_at = datetime.utcnow()
         audit_repository.log_entry(audit, run_id, "INFO", f"WordPress remediation finished: {totals}")
+        emit_progress(
+            on_progress,
+            f"Klaar — checked={totals['checked']} pending={totals['pending']} "
+            f"deleted={totals['deleted_label79']} login_invalid={totals['login_invalid']} "
+            f"site_errors={totals['site_errors']} errors={totals['errors']}",
+            level="success" if not totals["errors"] else "error",
+            step="finish",
+            status=run.status,
+        )
         audit.commit()
         return totals
     finally:

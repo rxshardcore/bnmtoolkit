@@ -1,7 +1,70 @@
 {% extends "base.html" %}
 {% block title %}WordPress Remediation — Domain Cleanup{% endblock %}
 {% block content %}
+<style>
+  .wp-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  .wp-actions .hint { font-size: 12px; color: #666; margin-left: 4px; }
+  .live-log {
+    background: #1e1e1e; color: #d4d4d4; border-radius: 6px; padding: 12px 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; line-height: 1.55; max-height: 360px; overflow-y: auto;
+    margin-bottom: 20px; box-shadow: inset 0 0 0 1px #333;
+  }
+  .live-log .log-line { white-space: pre-wrap; word-break: break-word; }
+  .live-log .ts { color: #6a9955; }
+  .live-log .site { color: #9cdcfe; }
+  .live-log .lvl-success { color: #4ec9b0; }
+  .live-log .lvl-error { color: #f44747; }
+  .live-log .lvl-warning { color: #dcdcaa; }
+  .live-log .lvl-info { color: #d4d4d4; }
+  .live-log .empty { color: #888; font-style: italic; }
+  .live-log-header {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 8px;
+  }
+  .live-log-header h2 { margin: 0; font-size: 18px; }
+  .job-badge { font-size: 12px; }
+  .btn-success { background: #27ae60; }
+  .btn-secondary { background: #7f8c8d; }
+  .row-actions { display: flex; gap: 4px; white-space: nowrap; }
+  .row-actions form { display: inline; }
+</style>
+
 <h1>WordPress Remediation</h1>
+
+<div class="card">
+  <div class="wp-actions">
+    <form class="inline" method="post" action="/trigger/wordpress-dry-run">
+      <button class="btn btn-primary" type="submit"
+              onclick="return confirm('Start dry-run voor alle failed-domain websites? Live log verschijnt hieronder.')">
+        Fix-scan (dry-run)
+      </button>
+    </form>
+    <form class="inline" method="post" action="/trigger/wordpress-live-run">
+      <button class="btn btn-danger" type="submit"
+              onclick="return confirm('LIVE remediatie starten? Plugins worden verwijderd en orders kunnen naar pending.')">
+        Fix alle (live)
+      </button>
+    </form>
+    <span class="hint">Semi-automatisch: knop → live log met stappen + hoe te fixen. Per rij ook één website.</span>
+  </div>
+
+  <div class="live-log-header">
+    <h2>Live log</h2>
+    <span id="job-status" class="job-badge badge badge-secondary">
+      {% if active_job_id %}job {{ active_job_id }}…{% else %}wacht op start{% endif %}
+    </span>
+  </div>
+  <div id="live-log" class="live-log" aria-live="polite">
+    <div class="empty" id="live-log-empty">
+      {% if active_job_id %}
+        Verbinden met job {{ active_job_id }}…
+      {% else %}
+        Druk op “Fix-scan (dry-run)” of “Fix” bij een website om hier live stappen te zien.
+      {% endif %}
+    </div>
+  </div>
+</div>
 
 <div class="card">
   <form method="get">
@@ -9,9 +72,9 @@
     <select id="status" name="status" onchange="this.form.submit()">
       <option value="">Alle statussen</option>
       {% for s in [
-        'login_invalid', 'site_404', 'site_500', 'site_unreachable',
-        'plugin_removed', 'plugin_not_found', 'plugin_remove_failed',
-        'missing_credentials', 'credential_decryption_failed',
+        'login_invalid', 'site_404', 'site_500', 'site_unreachable', 'login_blocked',
+        'plugin_removed', 'plugin_not_found', 'plugin_remove_failed', 'plugin_present_dry_run',
+        'missing_credentials', 'credential_decryption_failed', 'credential_schema_missing',
         'skipped_jg_label', 'deleted_label79'
       ] %}
       <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
@@ -25,7 +88,7 @@
 <thead>
 <tr>
   <th>Datum</th><th>Website</th><th>Voorbeeldorder</th><th>DB</th><th>Oude status</th>
-  <th>Resultaat</th><th>HTTP</th><th>Plugin</th><th>Newspaper</th><th>Bericht</th>
+  <th>Resultaat</th><th>HTTP</th><th>Plugin</th><th>Newspaper</th><th>Bericht</th><th>Actie</th>
 </tr>
 </thead>
 <tbody>
@@ -53,6 +116,24 @@
   </td>
   <td>{% if a.newspaper_theme %}<span class="badge badge-warning">{{ a.theme_name or 'Newspaper' }}</span>{% else %}-{% endif %}</td>
   <td>{{ a.result_message or '' }}</td>
+  <td>
+    {% if a.wp_domain %}
+    <div class="row-actions">
+      <form method="post" action="/trigger/wordpress-resolve">
+        <input type="hidden" name="domain" value="{{ a.wp_domain }}">
+        <input type="hidden" name="dry_run" value="1">
+        <button class="btn btn-sm btn-primary" type="submit"
+                onclick="return confirm('Dry-run fix voor {{ a.wp_domain }}?')">Scan</button>
+      </form>
+      <form method="post" action="/trigger/wordpress-resolve">
+        <input type="hidden" name="domain" value="{{ a.wp_domain }}">
+        <input type="hidden" name="dry_run" value="0">
+        <button class="btn btn-sm btn-danger" type="submit"
+                onclick="return confirm('LIVE fix voor {{ a.wp_domain }}? Plugin kan worden verwijderd.')">Fix</button>
+      </form>
+    </div>
+    {% endif %}
+  </td>
 </tr>
 {% endfor %}
 </tbody>
@@ -73,4 +154,74 @@
 {% endfor %}
 </tbody>
 </table>
+
+<script>
+(function () {
+  const params = new URLSearchParams(window.location.search);
+  const jobId = params.get("job") || {{ (active_job_id or "")|tojson }};
+  if (!jobId) return;
+
+  const logEl = document.getElementById("live-log");
+  const emptyEl = document.getElementById("live-log-empty");
+  const statusEl = document.getElementById("job-status");
+  let sawEof = false;
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = "job-badge badge " + (cls || "badge-secondary");
+  }
+
+  function appendLine(event) {
+    if (!event || event.step === "eof") {
+      sawEof = true;
+      const st = event && event.job_status;
+      if (st === "done") setStatus("job " + jobId + " — klaar", "badge-success");
+      else if (st === "failed") setStatus("job " + jobId + " — mislukt", "badge-danger");
+      else setStatus("job " + jobId + " — gestopt", "badge-secondary");
+      return;
+    }
+    if (!event.message) return;
+    if (emptyEl) emptyEl.remove();
+    const line = document.createElement("div");
+    const lvl = event.level || "info";
+    line.className = "log-line lvl-" + lvl;
+    const site = event.site ? ' <span class="site">[' + event.site + ']</span>' : "";
+    line.innerHTML =
+      '<span class="ts">' + (event.ts || "") + "</span>" + site + " " +
+      escapeHtml(event.message);
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+
+    if (event.job_status === "running") setStatus("job " + jobId + " — bezig…", "badge-warning");
+    else if (event.job_status === "done") setStatus("job " + jobId + " — klaar", "badge-success");
+    else if (event.job_status === "failed") setStatus("job " + jobId + " — mislukt", "badge-danger");
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  setStatus("job " + jobId + " — verbinden…", "badge-info");
+  const es = new EventSource("/wordpress-remediation/stream/" + encodeURIComponent(jobId));
+  es.onmessage = function (ev) {
+    try {
+      appendLine(JSON.parse(ev.data));
+      if (sawEof) es.close();
+    } catch (err) {
+      console.error(err);
+    }
+  };
+  es.onerror = function () {
+    if (sawEof) {
+      es.close();
+      return;
+    }
+    setStatus("job " + jobId + " — verbinding verbroken", "badge-danger");
+  };
+})();
+</script>
 {% endblock %}

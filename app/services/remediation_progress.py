@@ -1,0 +1,65 @@
+"""Shared progress helpers and human-readable fix guidance for WordPress remediation."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional
+
+ProgressCallback = Optional[Callable[[dict[str, Any]], None]]
+
+# Short Dutch guidance shown in the live log after each site result.
+FIX_GUIDANCE: dict[str, str] = {
+    "skipped_jg_label": (
+        "Overgeslagen (JG-label). Geen automatische fix — deze website hoort bij JG Webmarketing."
+    ),
+    "deleted_label79": (
+        "Domein heeft expired-label: open orders worden verwijderd (live) of zouden worden verwijderd (dry-run)."
+    ),
+    "missing_credentials": (
+        "Geen WordPress-credentials in Linkstatus. Voeg login toe of corrigeer het domein, daarna opnieuw proberen."
+    ),
+    "credential_schema_missing": (
+        "Credential-tabel niet gevonden in bron-DB1. Controleer of de WordPress-login tabel bestaat."
+    ),
+    "credential_decryption_failed": (
+        "Wachtwoord kon niet worden ontsleuteld. Controleer LINKSTATUS_DECRYPTION_KEY in .env."
+    ),
+    "site_unreachable": (
+        "Website niet bereikbaar (timeout/netwerk). Later opnieuw proberen of handmatig controleren of het domein online is."
+    ),
+    "site_404": (
+        "wp-login.php geeft 404. Domein mogelijk offline of WordPress elders gehost — overweeg handmatige cleanup."
+    ),
+    "site_500": (
+        "Website geeft 500-fout. Serverprobleem bij de klant; later opnieuw proberen."
+    ),
+    "login_invalid": (
+        "Login klopt niet. Update WordPress-gebruikersnaam/wachtwoord in Linkstatus en probeer opnieuw."
+    ),
+    "login_blocked": (
+        "Login geblokkeerd of time-out (captcha/WAF). Handmatig inloggen of later opnieuw proberen."
+    ),
+    "plugin_present_dry_run": (
+        "Plugin gevonden. Start LIVE remediatie om te deactiveren + verwijderen en orders op pending te zetten."
+    ),
+    "plugin_not_found": (
+        "Plugin staat er al niet meer. Live-run zet orders terug op pending; dry-run doet niets aan de DB."
+    ),
+    "plugin_removed": (
+        "Plugin verwijderd. Orders zijn (live) teruggezet naar pending — klaar."
+    ),
+    "plugin_remove_failed": (
+        "Plugin kon niet worden verwijderd. Handmatig verwijderen in wp-admin → Plugins, daarna opnieuw proberen."
+    ),
+}
+
+
+def emit_progress(on_progress: ProgressCallback, message: str, **kwargs: Any) -> None:
+    if not on_progress:
+        return
+    event: dict[str, Any] = {"level": kwargs.pop("level", "info"), "message": message}
+    event.update(kwargs)
+    on_progress(event)
+
+
+def guidance_for(status: str) -> str:
+    return FIX_GUIDANCE.get(status, f"Resultaat: {status}. Beoordeel handmatig of een retry nodig is.")

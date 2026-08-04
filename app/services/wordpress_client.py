@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
+from app.services.remediation_progress import emit_progress
 from app.utils.domain_normalization import normalize_domain
 
 logger = logging.getLogger(__name__)
+
+ProgressCallback = Optional[Callable[[dict[str, Any]], None]]
 
 MAC_CHROME_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -59,6 +63,7 @@ class WordPressClient:
         username: str,
         password: str,
         dry_run: bool = False,
+        on_progress: ProgressCallback = None,
     ) -> WordPressCheckResult:
         try:
             from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -68,6 +73,12 @@ class WordPressClient:
 
         base_url = self._base_url(domain)
         login_url = urljoin(base_url, "/wp-login.php")
+        site = normalize_domain(domain) or domain
+
+        def progress(message: str, **kwargs) -> None:
+            emit_progress(on_progress, message, site=site, **kwargs)
+
+        progress(f"Openen {login_url}", step="open_login")
 
         with sync_playwright() as playwright:
             browser = self._launch_browser(playwright)
@@ -92,38 +103,58 @@ class WordPressClient:
                 try:
                     response = page.goto(login_url, wait_until="domcontentloaded")
                 except PlaywrightTimeoutError:
+                    progress("Timeout bij laden wp-login.php", level="error", step="open_login", status="site_unreachable")
                     return WordPressCheckResult(status="site_unreachable", message="Timed out loading wp-login.php")
                 except Exception as exc:
+                    progress(f"Site niet bereikbaar: {exc}", level="error", step="open_login", status="site_unreachable")
                     return WordPressCheckResult(status="site_unreachable", message=str(exc))
 
                 http_status = response.status if response else None
+                progress(f"Loginpagina HTTP {http_status or '-'}", step="open_login")
                 site_error = self._classify_http_status(http_status)
                 if site_error:
+                    progress(f"Sitefout: {site_error}", level="error", step="open_login", status=site_error)
                     return WordPressCheckResult(status=site_error, http_status=http_status)
 
+                progress(f"Inloggen als {username}…", step="login")
                 try:
                     page.fill("#user_login", username)
                     page.fill("#user_pass", password)
                     page.click("#wp-submit")
                     page.wait_for_load_state("domcontentloaded")
                 except PlaywrightTimeoutError:
+                    progress("Login time-out (mogelijk captcha/WAF)", level="warning", step="login", status="login_blocked")
                     return WordPressCheckResult(status="login_blocked", http_status=http_status, message="Login timed out")
                 except Exception as exc:
+                    progress(f"Login geblokkeerd: {exc}", level="warning", step="login", status="login_blocked")
                     return WordPressCheckResult(status="login_blocked", http_status=http_status, message=str(exc))
 
                 if self._has_login_error(page):
+                    progress("Login ongeldig — credentials kloppen niet", level="error", step="login", status="login_invalid")
                     return WordPressCheckResult(status="login_invalid", http_status=http_status, message="Website = login klopt niet")
 
+                progress("Login gelukt — wp-admin openen…", level="success", step="admin")
                 admin_response = page.goto(urljoin(base_url, "/wp-admin/"), wait_until="domcontentloaded")
                 admin_status = admin_response.status if admin_response else None
                 site_error = self._classify_http_status(admin_status)
                 if site_error:
+                    progress(f"wp-admin sitefout: {site_error}", level="error", step="admin", status=site_error)
                     return WordPressCheckResult(status=site_error, http_status=admin_status)
                 if self._looks_like_login_page(page):
+                    progress("Terug op loginpagina — sessie/credentials ongeldig", level="error", step="admin", status="login_invalid")
                     return WordPressCheckResult(status="login_invalid", http_status=admin_status, message="Website = login klopt niet")
 
+                progress("Thema detecteren…", step="theme")
                 theme_name, newspaper_theme = self._detect_theme(page, base_url)
-                plugin_result = self._remove_plugin(page, base_url, dry_run=dry_run)
+                if theme_name:
+                    level = "warning" if newspaper_theme else "info"
+                    progress(
+                        f"Actief thema: {theme_name}" + (" (Newspaper)" if newspaper_theme else ""),
+                        level=level,
+                        step="theme",
+                    )
+
+                plugin_result = self._remove_plugin(page, base_url, dry_run=dry_run, on_progress=on_progress, site=site)
                 return WordPressCheckResult(
                     status=plugin_result["status"],
                     message=plugin_result.get("message", ""),
@@ -200,9 +231,21 @@ class WordPressClient:
             logger.warning("Could not detect WordPress theme: %s", exc)
             return "", False
 
-    def _remove_plugin(self, page, base_url: str, dry_run: bool) -> dict:
+    def _remove_plugin(
+        self,
+        page,
+        base_url: str,
+        dry_run: bool,
+        on_progress: ProgressCallback = None,
+        site: str = "",
+    ) -> dict:
+        def progress(message: str, **kwargs) -> None:
+            emit_progress(on_progress, message, site=site or None, **kwargs)
+
+        progress(f"Plugin zoeken: “{self.plugin_name}”…", step="plugin_scan")
         response = page.goto(urljoin(base_url, "/wp-admin/plugins.php"), wait_until="domcontentloaded")
         if response and response.status >= 500:
+            progress("plugins.php geeft 500", level="error", step="plugin_scan", status="site_500")
             return {
                 "status": "site_500",
                 "plugin_present": False,
@@ -210,6 +253,7 @@ class WordPressClient:
                 "plugin_was_active": None,
             }
         if response and response.status == 404:
+            progress("plugins.php geeft 404", level="error", step="plugin_scan", status="site_404")
             return {
                 "status": "site_404",
                 "plugin_present": False,
@@ -219,6 +263,7 @@ class WordPressClient:
 
         plugin_row = page.locator("tr").filter(has_text=self.plugin_name).first
         if not plugin_row.count():
+            progress("Plugin niet gevonden — hoeft niet verwijderd te worden", level="success", step="plugin_scan", status="plugin_not_found")
             return {
                 "status": "plugin_not_found",
                 "plugin_present": False,
@@ -229,8 +274,16 @@ class WordPressClient:
         deactivate = self._first_action(plugin_row, ("Deactivate", "Deactiveren"))
         activate = self._first_action(plugin_row, ("Activate", "Activeren"))
         plugin_was_active = deactivate.count() > 0
+        state = "actief" if plugin_was_active else "inactief"
+        progress(f"Plugin gevonden ({state})", level="warning", step="plugin_scan")
 
         if dry_run:
+            progress(
+                "Dry-run: zou deactiveren + verwijderen (geen wijzigingen)",
+                level="info",
+                step="plugin_remove",
+                status="plugin_present_dry_run",
+            )
             return {
                 "status": "plugin_present_dry_run",
                 "plugin_present": True,
@@ -241,6 +294,7 @@ class WordPressClient:
 
         try:
             if plugin_was_active:
+                progress("Plugin deactiveren…", step="plugin_deactivate")
                 deactivate.click()
                 page.wait_for_load_state("domcontentloaded")
                 plugin_row = page.locator("tr").filter(has_text=self.plugin_name).first
@@ -249,6 +303,7 @@ class WordPressClient:
 
             delete_link = self._first_action(plugin_row, ("Delete", "Verwijderen"))
             if not delete_link.count():
+                progress("Verwijder-actie niet beschikbaar in wp-admin", level="error", step="plugin_remove", status="plugin_remove_failed")
                 return {
                     "status": "plugin_remove_failed",
                     "plugin_present": True,
@@ -257,10 +312,13 @@ class WordPressClient:
                     "message": "Delete action not available",
                 }
 
+            progress("Plugin verwijderen…", step="plugin_remove")
             page.once("dialog", lambda dialog: dialog.accept())
             delete_link.click()
             page.wait_for_load_state("domcontentloaded")
             confirmed = self._confirm_plugin_delete_if_needed(page)
+            if confirmed:
+                progress("Verwijdering bevestigd", step="plugin_remove")
             page.goto(urljoin(base_url, "/wp-admin/plugins.php"), wait_until="domcontentloaded")
             remaining = page.locator("tr").filter(has_text=self.plugin_name).count()
             if remaining:
@@ -268,6 +326,15 @@ class WordPressClient:
                 page.goto(urljoin(base_url, "/wp-admin/plugins.php"), wait_until="domcontentloaded")
                 remaining = page.locator("tr").filter(has_text=self.plugin_name).count()
             removed = remaining == 0
+            if removed:
+                progress("Plugin succesvol verwijderd", level="success", step="plugin_remove", status="plugin_removed")
+            else:
+                progress(
+                    f"Plugin nog aanwezig na delete-flow (confirm={confirmed})",
+                    level="error",
+                    step="plugin_remove",
+                    status="plugin_remove_failed",
+                )
             return {
                 "status": "plugin_removed" if removed else "plugin_remove_failed",
                 "plugin_present": not removed,
@@ -276,6 +343,7 @@ class WordPressClient:
                 "message": "" if removed else f"Plugin still present after delete flow (confirm_clicked={confirmed})",
             }
         except Exception as exc:
+            progress(f"Plugin verwijderen mislukt: {exc}", level="error", step="plugin_remove", status="plugin_remove_failed")
             return {
                 "status": "plugin_remove_failed",
                 "plugin_present": True,

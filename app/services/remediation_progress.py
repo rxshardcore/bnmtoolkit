@@ -27,16 +27,16 @@ FIX_GUIDANCE: dict[str, str] = {
         "Website niet bereikbaar (timeout/netwerk). Later opnieuw proberen of handmatig controleren of het domein online is."
     ),
     "site_404": (
-        "wp-login.php geeft 404. Domein mogelijk offline of WordPress elders gehost — overweeg handmatige cleanup."
+        "REST endpoint geeft 404. Domein mogelijk offline of WordPress elders gehost — overweeg handmatige cleanup."
     ),
     "site_500": (
         "Website geeft 500-fout. Serverprobleem bij de klant; later opnieuw proberen."
     ),
     "login_invalid": (
-        "Login klopt niet. Update WordPress-gebruikersnaam/wachtwoord in Linkstatus en probeer opnieuw."
+        "REST Basic Auth login klopt niet. Update WordPress-gebruikersnaam/wachtwoord in Linkstatus en probeer opnieuw."
     ),
     "login_blocked": (
-        "Login geblokkeerd of time-out (captcha/WAF). Handmatig inloggen of later opnieuw proberen."
+        "REST API geblokkeerd (WAF/403 zonder auth-challenge). Controleer of de Basic Auth plugin actief is, of probeer later opnieuw."
     ),
     "plugin_present_dry_run": (
         "Plugin gevonden. Start LIVE remediatie om te deactiveren + verwijderen en orders op pending te zetten."

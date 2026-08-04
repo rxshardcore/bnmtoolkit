@@ -66,3 +66,4 @@ def test_wordpress_remediation_defaults():
     assert s.expired_label_id == 79
     assert s.wp_failed_statuses_list == ["failed_domain", "failed_domain_category"]
     assert s.wp_plugin_name == "Google Analytics Insertion"
+    assert s.wp_rest_login_path == "/wp-json/wp/v2/users/me"

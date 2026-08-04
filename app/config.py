@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     wp_failed_statuses: str = "failed_domain,failed_domain_category"
     wp_plugin_name: str = "Google Analytics Insertion"
     wp_newspaper_theme_name: str = "Newspaper"
+    # REST Basic Auth login check (Basic Auth plugin on target sites)
+    wp_rest_login_path: str = "/wp-json/wp/v2/users/me"
 
     @property
     def unusable_statuses_list(self) -> list[str]:

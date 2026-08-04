@@ -276,6 +276,7 @@ def run_wordpress_remediation(
         headless=settings.wp_remediation_headless,
         plugin_name=settings.wp_plugin_name,
         newspaper_theme_name=settings.wp_newspaper_theme_name,
+        rest_login_path=settings.wp_rest_login_path,
     )
 
     try:

@@ -1,12 +1,17 @@
 from app.services.wordpress_remediation_service import classify_label_preflight, group_orders_by_website
 
 
-def test_label_76_is_skipped_before_wordpress_login():
-    assert classify_label_preflight({12, 76}, jg_label_id=76, expired_label_id=79) == "skipped_jg_label"
+def test_label_76_triggers_jg_rest_login_check_not_skip():
+    assert classify_label_preflight({12, 76}, jg_label_id=76, expired_label_id=79) == "jg_rest_login_check"
 
 
 def test_label_79_uses_delete_route():
     assert classify_label_preflight({79}, jg_label_id=76, expired_label_id=79) == "deleted_label79"
+
+
+def test_label_79_takes_precedence_over_jg():
+    """Expired cleanup wins when both labels are present."""
+    assert classify_label_preflight({76, 79}, jg_label_id=76, expired_label_id=79) == "deleted_label79"
 
 
 def test_other_labels_continue_to_wordpress_remediation():

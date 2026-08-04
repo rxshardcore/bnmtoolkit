@@ -9,7 +9,13 @@ ProgressCallback = Optional[Callable[[dict[str, Any]], None]]
 # Short Dutch guidance shown in the live log after each site result.
 FIX_GUIDANCE: dict[str, str] = {
     "skipped_jg_label": (
-        "Overgeslagen (JG-label). Geen automatische fix — deze website hoort bij JG Webmarketing."
+        "Historisch: JG-label werd overgeslagen. Nieuwe runs doen een REST login-check (jg_login_ok / login_invalid)."
+    ),
+    "jg_login_ok": (
+        "JG Webmarketing: REST login werkt. Geen automatische plugin-fix — meld login/orders aan JG indien nodig."
+    ),
+    "login_ok": (
+        "REST login werkt."
     ),
     "deleted_label79": (
         "Domein heeft expired-label: open orders worden verwijderd (live) of zouden worden verwijderd (dry-run)."

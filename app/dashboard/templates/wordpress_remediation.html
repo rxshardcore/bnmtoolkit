@@ -42,11 +42,17 @@
     </form>
     <form class="inline" method="post" action="/trigger/wordpress-live-run">
       <button class="btn btn-danger" type="submit"
-              onclick="return confirm('LIVE remediatie starten? Plugins worden verwijderd en orders kunnen naar pending.')">
+              onclick="return confirm('LIVE remediatie starten? Plugins worden verwijderd en orders kunnen naar pending. JG-sites: alleen REST login-check.')">
         Fix alle (live)
       </button>
     </form>
-    <span class="hint">Semi-automatisch: knop → live log met stappen + hoe te fixen. Per rij ook één website.</span>
+    <a class="btn btn-secondary" href="/wordpress-remediation/export.csv?complete=1{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">
+      Exporteer CSV (compleet)
+    </a>
+    <a class="btn btn-secondary" href="/wordpress-remediation/export.csv?complete=1&amp;errors_only=1">
+      Exporteer fouten CSV
+    </a>
+    <span class="hint">Semi-automatisch: knop → live log. JG Webmarketing: REST login-check. CSV = alle attempts / alleen fouten.</span>
   </div>
 
   <div class="live-log-header">
@@ -73,6 +79,7 @@
       <option value="">Alle statussen</option>
       {% for s in [
         'login_invalid', 'site_404', 'site_500', 'site_unreachable', 'login_blocked',
+        'jg_login_ok', 'login_ok',
         'plugin_removed', 'plugin_not_found', 'plugin_remove_failed', 'plugin_present_dry_run',
         'missing_credentials', 'credential_decryption_failed', 'credential_schema_missing',
         'skipped_jg_label', 'deleted_label79'
@@ -80,6 +87,10 @@
       <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
       {% endfor %}
     </select>
+    {% if status_filter %}
+    <a class="btn btn-sm btn-secondary" style="margin-left:8px;"
+       href="/wordpress-remediation/export.csv?complete=1&amp;status={{ status_filter }}">Export filter → CSV</a>
+    {% endif %}
   </form>
 </div>
 
@@ -100,9 +111,9 @@
   <td>{{ a.source_db }}</td>
   <td>{{ a.old_status }}</td>
   <td>
-    {% if a.result_status in ['plugin_removed', 'plugin_not_found', 'deleted_label79'] %}
+    {% if a.result_status in ['plugin_removed', 'plugin_not_found', 'deleted_label79', 'jg_login_ok', 'login_ok'] %}
       <span class="badge badge-success">{{ a.result_status }}</span>
-    {% elif a.result_status in ['login_invalid', 'site_404', 'site_500', 'site_unreachable', 'plugin_remove_failed', 'credential_decryption_failed'] %}
+    {% elif a.result_status in ['login_invalid', 'site_404', 'site_500', 'site_unreachable', 'login_blocked', 'plugin_remove_failed', 'credential_decryption_failed'] %}
       <span class="badge badge-danger">{{ a.result_status }}</span>
     {% else %}
       <span class="badge badge-info">{{ a.result_status }}</span>

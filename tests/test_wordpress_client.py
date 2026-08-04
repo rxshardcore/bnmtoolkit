@@ -178,3 +178,43 @@ def test_remediate_timeout_is_site_unreachable():
         result = client.remediate("example.nl", "user", "pass", dry_run=True)
 
     assert result.status == "site_unreachable"
+
+
+def test_jg_site_only_checks_rest_login_ok():
+    client = WordPressClient(plugin_name="Google Analytics Insertion")
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.get.return_value = _FakeResponse(200, {"id": 1, "name": "Admin"})
+
+    events = []
+    with patch("app.services.wordpress_client.httpx.Client", return_value=fake_client):
+        result = client.remediate(
+            "https://jg-example.nl/",
+            "hugo",
+            "secret",
+            dry_run=False,
+            jg_site=True,
+            on_progress=events.append,
+        )
+
+    assert result.status == "jg_login_ok"
+    assert "JG" in result.message
+    fake_client.post.assert_not_called()
+    fake_client.delete.assert_not_called()
+    assert any("JG Webmarketing" in e.get("message", "") for e in events)
+
+
+def test_jg_site_reports_login_invalid_via_rest():
+    client = WordPressClient()
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.get.return_value = _FakeResponse(401, headers={"www-authenticate": "Basic"})
+
+    with patch("app.services.wordpress_client.httpx.Client", return_value=fake_client):
+        result = client.remediate("jg-example.nl", "hugo", "bad", jg_site=True)
+
+    assert result.status == "login_invalid"
+    assert result.message.startswith("[JG]")
+    fake_client.post.assert_not_called()

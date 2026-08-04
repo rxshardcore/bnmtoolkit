@@ -53,6 +53,80 @@ class WordPressClient:
         path = (rest_login_path or DEFAULT_REST_LOGIN_PATH).strip() or DEFAULT_REST_LOGIN_PATH
         self.rest_login_path = path if path.startswith("/") else f"/{path}"
 
+    def check_login(
+        self,
+        domain: str,
+        username: str,
+        password: str,
+        on_progress: ProgressCallback = None,
+        *,
+        jg_site: bool = False,
+    ) -> WordPressCheckResult:
+        """Test WP REST API connectivity with Basic Auth (no plugin changes)."""
+        base_url = self._base_url(domain)
+        site = normalize_domain(domain) or domain
+        login_url = f"{base_url.rstrip('/')}{self.rest_login_path}"
+
+        def progress(message: str, **kwargs) -> None:
+            emit_progress(on_progress, message, site=site, **kwargs)
+
+        owner = "JG Webmarketing" if jg_site else "site"
+        progress(
+            f"REST login-check ({owner}) {login_url} (Basic Auth als {username})",
+            step="login",
+        )
+
+        try:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                auth=(username, password),
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": "DomainCleanupBot/1.0 (+wordpress-remediation)",
+                },
+                follow_redirects=True,
+            ) as client:
+                login_error = self._rest_check_login(client, login_url, progress)
+                if login_error is not None:
+                    if jg_site and login_error.message:
+                        return WordPressCheckResult(
+                            status=login_error.status,
+                            message=f"[JG] {login_error.message}",
+                            http_status=login_error.http_status,
+                        )
+                    if jg_site:
+                        return WordPressCheckResult(
+                            status=login_error.status,
+                            message="[JG] REST login failed",
+                            http_status=login_error.http_status,
+                        )
+                    return login_error
+
+                progress("Login OK via REST Basic Auth", level="success", step="login")
+                if jg_site:
+                    progress(
+                        "JG-site: geen automatische plugin-fix — alleen REST login getest",
+                        level="info",
+                        step="jg",
+                        status="jg_login_ok",
+                    )
+                    return WordPressCheckResult(
+                        status="jg_login_ok",
+                        message="JG Webmarketing: REST login OK (geen auto-fix)",
+                        http_status=200,
+                    )
+                return WordPressCheckResult(
+                    status="login_ok",
+                    message="REST login OK",
+                    http_status=200,
+                )
+        except httpx.TimeoutException:
+            progress("REST time-out", level="error", step="login", status="site_unreachable")
+            return WordPressCheckResult(status="site_unreachable", message="REST API timed out")
+        except httpx.RequestError as exc:
+            progress(f"Site niet bereikbaar: {exc}", level="error", step="login", status="site_unreachable")
+            return WordPressCheckResult(status="site_unreachable", message=str(exc))
+
     def remediate(
         self,
         domain: str,
@@ -60,7 +134,20 @@ class WordPressClient:
         password: str,
         dry_run: bool = False,
         on_progress: ProgressCallback = None,
+        *,
+        login_only: bool = False,
+        jg_site: bool = False,
     ) -> WordPressCheckResult:
+        """Remediate via REST. For JG sites / login_only: only test REST Basic Auth login."""
+        if login_only or jg_site:
+            return self.check_login(
+                domain,
+                username,
+                password,
+                on_progress=on_progress,
+                jg_site=jg_site,
+            )
+
         base_url = self._base_url(domain)
         site = normalize_domain(domain) or domain
 

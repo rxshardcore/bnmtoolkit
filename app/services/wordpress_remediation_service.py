@@ -143,11 +143,15 @@ def _static_result(status: str, message: str = "", **kwargs) -> WordPressCheckRe
 
 
 def classify_label_preflight(label_ids: set[int], jg_label_id: int, expired_label_id: int) -> str | None:
-    """Return a preflight result status for labels that should not use WP login."""
-    if jg_label_id in label_ids:
-        return "skipped_jg_label"
+    """Return a preflight action for special labels.
+
+    JG sites are no longer skipped: they get a REST Basic Auth login check only
+    (no plugin removal). Expired label 79 still deletes open orders.
+    """
     if expired_label_id in label_ids:
         return "deleted_label79"
+    if jg_label_id in label_ids:
+        return "jg_rest_login_check"
     return None
 
 
@@ -167,6 +171,7 @@ def _emit_result(
 ) -> None:
     level = "success" if result.status in {
         "plugin_removed", "plugin_not_found", "deleted_label79", "plugin_present_dry_run",
+        "jg_login_ok", "login_ok",
     } else ("warning" if result.status in {"skipped_jg_label", "login_blocked"} else "error")
     if result.status in {"missing_credentials"}:
         level = "warning"
@@ -318,14 +323,6 @@ def run_wordpress_remediation(
                         settings.expired_label_id,
                     )
 
-                    if preflight_status == "skipped_jg_label":
-                        totals["skipped_jg"] += 1
-                        result = _static_result("skipped_jg_label", f"Skipped label {settings.jg_label_id}")
-                        _record_attempt(audit, run_id, db_name, order, result)
-                        _emit_result(on_progress, site=site, db_name=db_name, result=result)
-                        audit.commit()
-                        continue
-
                     if preflight_status == "deleted_label79":
                         if not settings.dry_run:
                             source.execute(
@@ -340,6 +337,15 @@ def run_wordpress_remediation(
                         _emit_result(on_progress, site=site, db_name=db_name, result=result)
                         audit.commit()
                         continue
+
+                    is_jg_site = preflight_status == "jg_rest_login_check"
+                    if is_jg_site:
+                        emit_progress(
+                            on_progress,
+                            f"[{db_name}] JG Webmarketing-site — alleen REST login-check (geen plugin-fix)",
+                            site=site,
+                            step="jg",
+                        )
 
                     if not credential_schema:
                         result = _static_result("credential_schema_missing", "Credential schema was not discovered")
@@ -357,6 +363,8 @@ def run_wordpress_remediation(
                     )
                     if not credentials:
                         result = _static_result("missing_credentials", "No WordPress credentials found")
+                        if is_jg_site:
+                            result = _static_result("missing_credentials", "[JG] No WordPress credentials found")
                         _record_attempt(audit, run_id, db_name, order, result)
                         _emit_result(on_progress, site=site, db_name=db_name, result=result)
                         audit.commit()
@@ -369,7 +377,10 @@ def run_wordpress_remediation(
                         )
                         password = decrypted.value
                     except PasswordDecryptionError as exc:
-                        result = _static_result("credential_decryption_failed", str(exc))
+                        msg = str(exc)
+                        if is_jg_site:
+                            msg = f"[JG] {msg}"
+                        result = _static_result("credential_decryption_failed", msg)
                         _record_attempt(audit, run_id, db_name, order, result)
                         _emit_result(on_progress, site=site, db_name=db_name, result=result)
                         totals["errors"] += 1
@@ -382,7 +393,10 @@ def run_wordpress_remediation(
                         password=password,
                         dry_run=settings.dry_run,
                         on_progress=on_progress,
+                        jg_site=is_jg_site,
                     )
+                    if is_jg_site:
+                        totals["skipped_jg"] += 1  # counted as JG login-check (no plugin mutation)
 
                     if result.status in {"site_404", "site_500", "site_unreachable"}:
                         totals["site_errors"] += 1

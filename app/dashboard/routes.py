@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import logging
 from typing import Callable
 
 from fastapi import FastAPI, Request, Depends, Form, Query
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 from app.clients.audit_db import get_audit_session
@@ -340,6 +342,46 @@ def register_routes(
                 "active_job_id": job,
                 "user": user,
             })
+        finally:
+            session.close()
+
+    @app.get("/wordpress-remediation/export.csv")
+    def wordpress_remediation_export_csv(
+        status: str = Query(""),
+        errors_only: str = Query(""),
+        complete: str = Query("1"),
+        user: str = Depends(auth),
+    ):
+        """Download WordPress remediation attempts as CSV (complete or errors-only)."""
+        session = _audit()
+        try:
+            want_errors = errors_only in {"1", "true", "yes"}
+            # complete=1 → all historical rows (no per-domain dedupe), high limit
+            want_complete = complete in {"1", "true", "yes", ""}
+            attempts = audit_repository.get_wordpress_remediation_attempts(
+                session,
+                status=status or None,
+                limit=50000,
+                errors_only=want_errors and not status,
+                dedupe=not want_complete,
+            )
+            rows = audit_repository.wordpress_attempts_to_csv_rows(attempts)
+            buf = io.StringIO()
+            fieldnames = list(rows[0].keys()) if rows else [
+                "id", "created_at", "run_id", "source_db", "wp_domain", "openorder_id",
+                "domain_id", "old_status", "result_status", "result_message", "http_status",
+                "plugin_present", "plugin_removed", "plugin_was_active", "newspaper_theme",
+                "theme_name",
+            ]
+            writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+            filename = "wordpress_remediation_errors.csv" if want_errors else "wordpress_remediation_export.csv"
+            return Response(
+                content=buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
         finally:
             session.close()
 

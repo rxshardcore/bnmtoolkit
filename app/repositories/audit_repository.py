@@ -190,16 +190,38 @@ def remove_processed_domain(session: Session, normalized_domain: str) -> bool:
 
 # -- WordPress remediation ----------------------------------------------------
 
+WP_ERROR_STATUSES = frozenset({
+    "login_invalid",
+    "login_blocked",
+    "site_404",
+    "site_500",
+    "site_unreachable",
+    "plugin_remove_failed",
+    "missing_credentials",
+    "credential_decryption_failed",
+    "credential_schema_missing",
+})
+
+
 def get_wordpress_remediation_attempts(
     session: Session,
     status: str | None = None,
     limit: int = 500,
+    *,
+    errors_only: bool = False,
+    dedupe: bool = True,
 ) -> list[WordPressRemediationAttempt]:
     ensure_wordpress_remediation_tables(session)
     q = session.query(WordPressRemediationAttempt)
     if status:
         q = q.filter(WordPressRemediationAttempt.result_status == status)
-    rows = q.order_by(WordPressRemediationAttempt.id.desc()).limit(limit * 5).all()
+    elif errors_only:
+        q = q.filter(WordPressRemediationAttempt.result_status.in_(sorted(WP_ERROR_STATUSES)))
+    # Pull a wider window when deduping so unique websites still fill the limit
+    fetch_limit = limit * 5 if dedupe else limit
+    rows = q.order_by(WordPressRemediationAttempt.id.desc()).limit(fetch_limit).all()
+    if not dedupe:
+        return rows
     seen: set[str] = set()
     grouped: list[WordPressRemediationAttempt] = []
     for row in rows:
@@ -211,6 +233,31 @@ def get_wordpress_remediation_attempts(
         if len(grouped) >= limit:
             break
     return grouped
+
+
+def wordpress_attempts_to_csv_rows(attempts: list[WordPressRemediationAttempt]) -> list[dict]:
+    """Flatten attempt ORM rows into CSV-serializable dicts."""
+    rows: list[dict] = []
+    for a in attempts:
+        rows.append({
+            "id": a.id,
+            "created_at": a.created_at.isoformat(sep=" ", timespec="seconds") if a.created_at else "",
+            "run_id": a.run_id,
+            "source_db": a.source_db or "",
+            "wp_domain": a.wp_domain or "",
+            "openorder_id": a.openorder_id or "",
+            "domain_id": a.domain_id or "",
+            "old_status": a.old_status or "",
+            "result_status": a.result_status or "",
+            "result_message": a.result_message or "",
+            "http_status": a.http_status if a.http_status is not None else "",
+            "plugin_present": bool(a.plugin_present),
+            "plugin_removed": bool(a.plugin_removed),
+            "plugin_was_active": "" if a.plugin_was_active is None else bool(a.plugin_was_active),
+            "newspaper_theme": bool(a.newspaper_theme),
+            "theme_name": a.theme_name or "",
+        })
+    return rows
 
 
 def get_wordpress_newspaper_sites(session: Session, limit: int = 500) -> list[WordPressNewspaperSite]:

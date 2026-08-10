@@ -20,6 +20,14 @@ FIX_GUIDANCE: dict[str, str] = {
     "deleted_label79": (
         "Domein heeft expired-label: open orders worden verwijderd (live) of zouden worden verwijderd (dry-run)."
     ),
+    "cancelled_hostingindustries": (
+        "Domein is opgezegd/niet bruikbaar in HostingIndustries. Linkstatus wordt opgeruimd "
+        "(label 79 + orders) en er wordt een mailconcept opgesteld: domeinnaam niet meer beschikbaar."
+    ),
+    "not_in_hostingindustries": (
+        "Domein staat niet meer in HostingIndustries. Linkstatus wordt opgeruimd "
+        "(label 79 + orders) en er wordt een mailconcept opgesteld: domeinnaam niet meer beschikbaar."
+    ),
     "missing_credentials": (
         "Geen WordPress-credentials in Linkstatus. Voeg login toe of corrigeer het domein, daarna opnieuw proberen."
     ),

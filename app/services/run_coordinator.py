@@ -27,6 +27,7 @@ from app.services.mailgun_service import send_email
 from app.services.report_service import save_csv_export, save_json_report
 from app.services.sheets_service import mark_domains_expired_via_n8n
 from app.utils.domain_normalization import normalize_domain
+from app.utils.domain_status import is_unusable_status
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ class RunCoordinator:
 
             all_unusable = [
                 snap for snap in snapshots
-                if snap.status in s.unusable_statuses_list
+                if is_unusable_status(snap.status, s.unusable_statuses_list)
             ]
 
             unusable = [
@@ -130,7 +131,7 @@ class RunCoordinator:
 
                     for snap in snapshots:
                         norm = normalize_domain(snap.full_domain)
-                        is_unusable = snap.status in s.unusable_statuses_list
+                        is_unusable = is_unusable_status(snap.status, s.unusable_statuses_list)
                         matched = domain_lookup.get(norm)
 
                         if matched:

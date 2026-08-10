@@ -65,6 +65,7 @@ from app.clients.hostingindustries import HostingIndustriesClient
 from app.clients.source_db import Domain, DomLabel, get_source_session
 from app.config import get_settings
 from app.utils.domain_normalization import normalize_domain
+from app.utils.domain_status import status_has_cancelled_marker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("fix_label_zero")
@@ -73,13 +74,12 @@ logger = logging.getLogger("fix_label_zero")
 # worden: 0 (leeg/kapot) en 79 ("Deleted").
 RESTORABLE_LABEL_IDS = {0, 79}
 ACTIVE_STATUSES = {"active", "actief"}
-CANCELLED_MARKERS = ("opgezegd", "cancel", "geannuleerd", "deleted", "verwijderd")
 
 
 def is_restorable(status: str) -> bool:
     """Actief én niet opgezegd, uitsluitend op basis van de status-tekst."""
     status_l = (status or "").strip().lower()
-    if any(marker in status_l for marker in CANCELLED_MARKERS):
+    if status_has_cancelled_marker(status):
         return False
     return status_l in ACTIVE_STATUSES
 

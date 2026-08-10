@@ -52,7 +52,7 @@
     <a class="btn btn-secondary" href="/wordpress-remediation/export.csv?complete=1&amp;errors_only=1">
       Exporteer fouten CSV
     </a>
-    <span class="hint">Semi-automatisch: knop → live log. JG Webmarketing: REST login-check. CSV = alle attempts / alleen fouten.</span>
+    <span class="hint">Semi-automatisch: knop → live log. Controleert ook HostingIndustries op opgezegde domeinen (opruimen + mail). JG: REST login-check. CSV = alle attempts / alleen fouten.</span>
   </div>
 
   <div class="live-log-header">
@@ -82,7 +82,8 @@
         'jg_login_ok', 'login_ok',
         'plugin_removed', 'plugin_not_found', 'plugin_remove_failed', 'plugin_present_dry_run',
         'missing_credentials', 'credential_decryption_failed', 'credential_schema_missing',
-        'skipped_jg_label', 'deleted_label79'
+        'skipped_jg_label', 'deleted_label79',
+        'cancelled_hostingindustries', 'not_in_hostingindustries'
       ] %}
       <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
       {% endfor %}
@@ -111,7 +112,7 @@
   <td>{{ a.source_db }}</td>
   <td>{{ a.old_status }}</td>
   <td>
-    {% if a.result_status in ['plugin_removed', 'plugin_not_found', 'deleted_label79', 'jg_login_ok', 'login_ok'] %}
+    {% if a.result_status in ['plugin_removed', 'plugin_not_found', 'deleted_label79', 'jg_login_ok', 'login_ok', 'cancelled_hostingindustries', 'not_in_hostingindustries'] %}
       <span class="badge badge-success">{{ a.result_status }}</span>
     {% elif a.result_status in ['login_invalid', 'site_404', 'site_500', 'site_unreachable', 'login_blocked', 'plugin_remove_failed', 'credential_decryption_failed'] %}
       <span class="badge badge-danger">{{ a.result_status }}</span>

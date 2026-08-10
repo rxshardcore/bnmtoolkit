@@ -62,6 +62,7 @@ def test_dutch_copy():
     drafts = build_drafts(_make_orders(), dry_run=False)
     html = drafts[0].body_html
     assert "verlopen" in html
+    assert "niet meer beschikbaar" in html
     assert "ander domein" in html
     assert "Zodra je vervangende domeinen" in html
 
@@ -77,3 +78,4 @@ def test_subject():
     jan_draft = next(d for d in drafts if d.admin_email == "jan@test.nl")
     assert "Actie nodig" in jan_draft.subject
     assert "2 order(s)" in jan_draft.subject
+    assert "niet meer beschikbare domeinen" in jan_draft.subject

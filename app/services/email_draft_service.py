@@ -82,7 +82,9 @@ def build_drafts(
             for o in orders
         ]
 
-        subject = f"Actie nodig: {len(rows)} order(s) op verlopen of niet-bestaande domeinen"
+        subject = (
+            f"Actie nodig: {len(rows)} order(s) op verlopen of niet meer beschikbare domeinen"
+        )
         html = template.render(
             admin_name=info["name"] or "Team",
             orders=rows,
